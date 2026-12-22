@@ -11,9 +11,7 @@ import java.util.Date;
 
 public class JWTUtils {
 
-    //    private static String SECRET = RandomStringUtils.randomAlphabetic(16);
-    public static String SECRET;
-
+    public static volatile String SECRET = "inquisition-default-secret";
 
     private static final long EXPIRATION = 1000L * 60 * 60 * 24 * 30;
 
@@ -47,30 +45,33 @@ public class JWTUtils {
 
     public static boolean verifyToken(String token) {
         try {
-            if (token != null) {
-                JWT.require(Algorithm.HMAC256(SECRET)).build().verify(token);
+            if (token != null && !token.isBlank()) {
+                JWT.require(Algorithm.HMAC256(SECRET)).build().verify(stripBearer(token));
                 return true;
-            } else {
-                return false;
             }
+            return false;
         } catch (Exception e) {
             return false;
         }
     }
 
+    private static String stripBearer(String token) {
+        if (token == null) {
+            return "";
+        }
+        String trimmed = token.trim();
+        return trimmed.startsWith("Bearer ") ? trimmed.substring(7).trim() : trimmed;
+    }
+
     public static Long getId(String token) {
-        assert token != null;
-        return JWT.decode(token.substring(7)).getClaim("id").asLong();
+        return JWT.decode(stripBearer(token)).getClaim("id").asLong();
     }
 
     public static String getAccount(String token) {
-        assert token != null;
-        return JWT.decode(token.substring(7)).getClaim("account").asString();
+        return JWT.decode(stripBearer(token)).getClaim("account").asString();
     }
 
     public static String getType(String token) {
-        assert token != null;
-        return JWT.decode(token).getClaim("type").asString();
+        return JWT.decode(stripBearer(token)).getClaim("type").asString();
     }
 }
-

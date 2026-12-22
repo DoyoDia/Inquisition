@@ -12,7 +12,7 @@ import moe.dazecake.inquisition.service.impl.AccountServiceImpl;
 import moe.dazecake.inquisition.utils.Result;
 import org.springframework.web.bind.annotation.*;
 
-import javax.annotation.Resource;
+import jakarta.annotation.Resource;
 import java.util.HashMap;
 
 @Tag(name = "账号接口")

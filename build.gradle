@@ -1,12 +1,17 @@
 plugins {
     id 'java'
-    id 'org.springframework.boot' version '2.7.0'
-    id 'io.spring.dependency-management' version '1.0.11.RELEASE'
+    id 'org.springframework.boot' version '3.4.3'
+    id 'io.spring.dependency-management' version '1.1.7'
 }
 
 group = 'moe.dazecake'
-version = '1.2.8.2'
-sourceCompatibility = '11'
+version = '2.0.0'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
 
 configurations {
     compileOnly {
@@ -16,34 +21,46 @@ configurations {
 
 repositories {
     mavenLocal()
-    maven {url 'https://maven.aliyun.com/nexus/content/groups/public/'}
+    maven { url 'https://maven.aliyun.com/repository/public/' }
     mavenCentral()
 }
 
 dependencies {
-    implementation 'org.springframework.boot:spring-boot-starter-websocket:2.7.0'
-    testImplementation 'junit:junit:4.13.1'
-    compileOnly 'org.projectlombok:lombok:1.18.24'
-    developmentOnly 'org.springframework.boot:spring-boot-devtools:2.7.0'
-    runtimeOnly 'mysql:mysql-connector-java:8.0.29'
-    annotationProcessor 'org.projectlombok:lombok:1.18.24'
-    testImplementation 'org.springframework.boot:spring-boot-starter-test:2.7.0'
-    implementation 'com.baomidou:mybatis-plus-boot-starter:3.5.2'
-    implementation 'org.springdoc:springdoc-openapi-ui:1.6.9'
-    implementation 'com.auth0:java-jwt:3.19.2'
-    implementation 'commons-codec:commons-codec:1.15'
-    implementation 'com.google.code.gson:gson:2.9.0'
-    implementation 'org.springframework.boot:spring-boot-starter-mail:2.7.0'
-    implementation 'com.gitee.sunchenbin.mybatis.actable:mybatis-enhance-actable:1.5.0.RELEASE'
-    implementation 'com.alibaba:druid-spring-boot-starter:1.2.11'
+    implementation 'org.springframework.boot:spring-boot-starter-web'
+    implementation 'org.springframework.boot:spring-boot-starter-mail'
+    implementation 'org.springframework.boot:spring-boot-starter-validation'
+    implementation 'org.springframework.boot:spring-boot-starter-actuator'
+
+    implementation 'com.baomidou:mybatis-plus-spring-boot3-starter:3.5.9'
+    implementation 'com.baomidou:mybatis-plus-jsqlparser:3.5.9'
+    runtimeOnly 'com.mysql:mysql-connector-j'
+
+    implementation 'org.springdoc:springdoc-openapi-starter-webmvc-ui:2.8.5'
+    implementation 'com.auth0:java-jwt:4.4.0'
+    implementation 'commons-codec:commons-codec:1.17.2'
+    implementation 'org.apache.commons:commons-lang3:3.17.0'
+    implementation 'com.google.code.gson:gson:2.11.0'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     implementation 'com.zjiecode:wxpusher-java-sdk:2.1.4'
-    implementation 'com.squareup.okhttp3:okhttp:4.10.0'
-    implementation 'com.qcloud:cos_api:5.6.105'
-    implementation 'com.amazonaws:aws-java-sdk-s3:1.12.603'
-    implementation 'com.squareup.okhttp3:okhttp:4.10.0'
-    implementation 'org.mapstruct:mapstruct:1.5.3.Final'
-    annotationProcessor 'org.mapstruct:mapstruct-processor:1.5.3.Final'
+    implementation 'com.qcloud:cos_api:5.6.227'
+    implementation 'software.amazon.awssdk:s3:2.29.52'
+
+    implementation 'org.mapstruct:mapstruct:1.6.3'
+    compileOnly 'org.projectlombok:lombok:1.18.36'
+    annotationProcessor 'org.projectlombok:lombok:1.18.36'
+    annotationProcessor 'org.projectlombok:lombok-mapstruct-binding:0.2.0'
+    annotationProcessor 'org.mapstruct:mapstruct-processor:1.6.3'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testRuntimeOnly 'com.h2database:h2'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
-test{
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.compilerArgs.add('-parameters')
+}
+
+tasks.named('test') {
     useJUnitPlatform()
 }

@@ -2,12 +2,18 @@ package moe.dazecake.inquisition.controller;
 
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.annotation.Resource;
 import moe.dazecake.inquisition.annotation.UserLogin;
 import moe.dazecake.inquisition.mapper.AccountMapper;
 import moe.dazecake.inquisition.model.dto.account.AccountDTO;
 import moe.dazecake.inquisition.model.dto.cdk.RawCDKDTO;
 import moe.dazecake.inquisition.model.dto.log.LogDTO;
-import moe.dazecake.inquisition.model.dto.user.*;
+import moe.dazecake.inquisition.model.dto.notice.FeishuConfigDTO;
+import moe.dazecake.inquisition.model.dto.user.CreateUserByCDKDTO;
+import moe.dazecake.inquisition.model.dto.user.CreateUserByPayDTO;
+import moe.dazecake.inquisition.model.dto.user.UpdateAccountAndPasswordDTO;
+import moe.dazecake.inquisition.model.dto.user.UserLoginDTO;
+import moe.dazecake.inquisition.model.dto.user.UserStatusSTO;
 import moe.dazecake.inquisition.model.entity.AccountEntity;
 import moe.dazecake.inquisition.model.entity.NoticeEntitySet.NoticeEntity;
 import moe.dazecake.inquisition.model.entity.NoticeEntitySet.WXUID;
@@ -19,8 +25,6 @@ import moe.dazecake.inquisition.utils.JWTUtils;
 import moe.dazecake.inquisition.utils.Result;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.*;
-
-import javax.annotation.Resource;
 
 @Tag(name = "用户接口")
 @ResponseBody
@@ -58,7 +62,6 @@ public class UserController {
                 createUserByPayDTO.getPassword(),
                 createUserByPayDTO.getServer());
     }
-
 
     @Operation(summary = "登陆我的账号")
     @PostMapping("/userLogin")
@@ -147,7 +150,7 @@ public class UserController {
     @Operation(summary = "获取微信推送回调")
     @PostMapping("/getWechatCallback")
     public void getWechatCallback(@RequestBody WechatCallbackEntity wechatCallback) {
-        if (enableWxPusher) {
+        if (enableWxPusher && wechatCallback != null && wechatCallback.getData() != null) {
             AccountEntity accountEntity = accountMapper.selectById(wechatCallback.getData().getExtra());
             if (accountEntity != null) {
                 var noticeEntity = accountEntity.getNotice();
@@ -186,4 +189,18 @@ public class UserController {
         return userService.getRefresh(JWTUtils.getId(token));
     }
 
+    @UserLogin
+    @Operation(summary = "测试我的飞书 Webhook 推送")
+    @PostMapping("/testMyFeishuWebhook")
+    public Result<String> testMyFeishuWebhook(@RequestHeader("Authorization") String token,
+                                              @RequestBody(required = false) FeishuConfigDTO feishuConfigDTO) {
+        return userService.testMyFeishuWebhook(JWTUtils.getId(token), feishuConfigDTO);
+    }
+
+    @UserLogin
+    @Operation(summary = "重置当前账号理智状态")
+    @PostMapping("/resetMyDynamicInfo")
+    public Result<String> resetMyDynamicInfo(@RequestHeader("Authorization") String token) {
+        return userService.resetMyDynamicInfo(JWTUtils.getId(token));
+    }
 }

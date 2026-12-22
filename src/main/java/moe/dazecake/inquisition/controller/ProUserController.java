@@ -20,7 +20,7 @@ import moe.dazecake.inquisition.utils.JWTUtils;
 import moe.dazecake.inquisition.utils.Result;
 import org.springframework.web.bind.annotation.*;
 
-import javax.annotation.Resource;
+import jakarta.annotation.Resource;
 import java.util.ArrayList;
 
 @Tag(name = "高级用户接口")
@@ -139,8 +139,9 @@ public class ProUserController {
     @ProUserLogin
     @Operation(summary = "为附属用户激活CDK")
     @PostMapping("/activateSubUserCdk")
-    public Result<String> activateSubUserCdk(@RequestBody ActiveAccountCDKDTO activeAccountCDKDTO) {
-        return proUserService.activateSubUserCdk(activeAccountCDKDTO.getId(), activeAccountCDKDTO.getCdk());
+    public Result<String> activateSubUserCdk(@RequestHeader("Authorization") String token,
+                                             @RequestBody ActiveAccountCDKDTO activeAccountCDKDTO) {
+        return proUserService.activateSubUserCdk(JWTUtils.getId(token), activeAccountCDKDTO.getId(), activeAccountCDKDTO.getCdk());
     }
 
     @ProUserLogin

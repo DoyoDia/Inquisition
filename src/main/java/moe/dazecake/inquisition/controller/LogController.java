@@ -12,7 +12,7 @@ import moe.dazecake.inquisition.service.impl.LogServiceImpl;
 import moe.dazecake.inquisition.utils.Result;
 import org.springframework.web.bind.annotation.*;
 
-import javax.annotation.Resource;
+import jakarta.annotation.Resource;
 
 @Tag(name = "日志接口")
 @ResponseBody

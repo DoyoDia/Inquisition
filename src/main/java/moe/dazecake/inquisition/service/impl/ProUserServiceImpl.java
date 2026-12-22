@@ -2,6 +2,7 @@ package moe.dazecake.inquisition.service.impl;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import jakarta.annotation.Resource;
 import moe.dazecake.inquisition.constant.ResponseCodeConstants;
 import moe.dazecake.inquisition.constant.enums.CDKWrapper;
 import moe.dazecake.inquisition.mapper.AccountMapper;
@@ -30,17 +31,20 @@ import moe.dazecake.inquisition.utils.Encoder;
 import moe.dazecake.inquisition.utils.JWTUtils;
 import moe.dazecake.inquisition.utils.Result;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.lang.NonNull;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
-import javax.annotation.Resource;
-import javax.validation.constraints.NotNull;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Objects;
 
 @Service
 public class ProUserServiceImpl implements ProUserService {
 
-    private static final String salt = "arklightspro";
+    private static final String SALT = "arklightspro";
 
     @Resource
     private DynamicInfo dynamicInfo;
@@ -69,16 +73,10 @@ public class ProUserServiceImpl implements ProUserService {
     @Value("${inquisition.price.daily:1.0}")
     private Double dailyPrice;
 
-    @Value("${inquisition.price.rogue_1:40.0}")
-    private Double rogue1Price;
-
-    @Value("${inquisition.price.rogue_2:40.0}")
-    private Double rogue2Price;
-
     @Override
     public void CreateProUser(CreateProUserDTO createProUserDTO) {
         var proUserEntity = ProUserConvert.INSTANCE.toProUserEntity(createProUserDTO);
-        proUserEntity.setPassword(Encoder.MD5(proUserEntity.getPassword() + salt));
+        proUserEntity.setPassword(Encoder.MD5(proUserEntity.getPassword() + SALT));
         proUserMapper.insert(proUserEntity);
     }
 
@@ -90,8 +88,18 @@ public class ProUserServiceImpl implements ProUserService {
 
     @Override
     public Result<String> updateProUser(ProUserDTO proUserDTO) {
+        var existing = proUserMapper.selectById(proUserDTO.getId());
+        if (existing == null) {
+            return Result.notFound("用户不存在");
+        }
         var proUserEntity = ProUserConvert.INSTANCE.toProUserEntity(proUserDTO);
-        proUserEntity.setPassword(Encoder.MD5(proUserEntity.getPassword() + salt));
+        // 避免重复哈希未修改的密码
+        if (proUserDTO.getPassword() == null || proUserDTO.getPassword().isBlank()
+                || Objects.equals(proUserDTO.getPassword(), existing.getPassword())) {
+            proUserEntity.setPassword(existing.getPassword());
+        } else {
+            proUserEntity.setPassword(Encoder.MD5(proUserDTO.getPassword() + SALT));
+        }
         proUserMapper.updateById(proUserEntity);
         return Result.success("修改成功");
     }
@@ -104,13 +112,12 @@ public class ProUserServiceImpl implements ProUserService {
         var account = proUserMapper.selectOne(
                 Wrappers.<ProUserEntity>lambdaQuery()
                         .eq(ProUserEntity::getUsername, proUserLoginDTO.getUsername())
-                        .eq(ProUserEntity::getPassword, Encoder.MD5(proUserLoginDTO.getPassword() + salt))
+                        .eq(ProUserEntity::getPassword, Encoder.MD5(proUserLoginDTO.getPassword() + SALT))
         );
         if (account != null) {
             return Result.success(new ProUserLoginVO(JWTUtils.generateTokenForProUser(account)), "登录成功");
-        } else {
-            return Result.unauthorized("用户名或密码错误");
         }
+        return Result.unauthorized("用户名或密码错误");
     }
 
     @Override
@@ -118,47 +125,40 @@ public class ProUserServiceImpl implements ProUserService {
         var proUserEntity = proUserMapper.selectById(id);
         if (proUserEntity != null) {
             return Result.success(ProUserConvert.INSTANCE.toProUserDTO(proUserEntity), "获取成功");
-        } else {
-            return Result.notFound("用户不存在");
         }
+        return Result.notFound("用户不存在");
     }
 
     @Override
     public Result<String> updateProUserPassword(Long id, UpdateProUserPasswordDTO updateProUserPasswordDTO) {
         var old = proUserMapper.selectById(id);
-
-        if (Encoder.MD5(updateProUserPasswordDTO.getOldPassword() + salt).equals(old.getPassword())) {
-            old.setPassword(Encoder.MD5(updateProUserPasswordDTO.getNewPassword() + salt));
+        if (old == null) {
+            return Result.notFound("用户不存在");
+        }
+        if (Encoder.MD5(updateProUserPasswordDTO.getOldPassword() + SALT).equals(old.getPassword())) {
+            old.setPassword(Encoder.MD5(updateProUserPasswordDTO.getNewPassword() + SALT));
             proUserMapper.updateById(old);
             return Result.success("修改成功");
-        } else {
-            return Result.forbidden("旧密码错误");
         }
+        return Result.forbidden("旧密码错误");
     }
 
     @Override
     public Result<PageQueryVO<AccountWithSanVO>> queryAllSubUser(Long id, String type, Integer current, Integer size) {
         var wrapper = Wrappers.<AccountEntity>lambdaQuery().eq(AccountEntity::getAgent, id);
         switch (type) {
-            case "all":
-                break;
-            case "active":
-                wrapper.gt(AccountEntity::getExpireTime, LocalDateTime.now())
-                        .eq(AccountEntity::getDelete, 0);
-                break;
-            case "expired":
-                wrapper.lt(AccountEntity::getExpireTime, LocalDateTime.now())
-                        .eq(AccountEntity::getDelete, 0);
-                break;
-            case "frozen":
-                wrapper.eq(AccountEntity::getFreeze, 1)
-                        .eq(AccountEntity::getDelete, 0);
-                break;
-            case "deleted":
-                wrapper.eq(AccountEntity::getDelete, 1);
-                break;
-            default:
+            case "all" -> {
+            }
+            case "active" -> wrapper.gt(AccountEntity::getExpireTime, LocalDateTime.now())
+                    .eq(AccountEntity::getDelete, 0);
+            case "expired" -> wrapper.lt(AccountEntity::getExpireTime, LocalDateTime.now())
+                    .eq(AccountEntity::getDelete, 0);
+            case "frozen" -> wrapper.eq(AccountEntity::getFreeze, 1)
+                    .eq(AccountEntity::getDelete, 0);
+            case "deleted" -> wrapper.eq(AccountEntity::getDelete, 1);
+            default -> {
                 return Result.paramError("参数错误");
+            }
         }
         var data = accountMapper.selectPage(new Page<>(current, size), wrapper);
         return Result.success(accountService.getAccountWithSanVOPageQueryVO(data), "查询成功");
@@ -178,15 +178,20 @@ public class ProUserServiceImpl implements ProUserService {
     @Override
     public void updateSubAccount(Long id, AccountDTO accountDTO) {
         var oldSubAccountEntity = accountMapper.selectById(accountDTO.getId());
-
-        if (oldSubAccountEntity != null) {
-            if (oldSubAccountEntity.getAgent().equals(id)) {
-                var newSubAccountEntity = AccountConvert.INSTANCE.toAccountEntity(accountDTO);
-                newSubAccountEntity.setExpireTime(oldSubAccountEntity.getExpireTime());
-                newSubAccountEntity.setRefresh(oldSubAccountEntity.getRefresh());
-                newSubAccountEntity.setTaskType(oldSubAccountEntity.getTaskType());
-                accountMapper.updateById(newSubAccountEntity);
+        if (oldSubAccountEntity != null && Objects.equals(oldSubAccountEntity.getAgent(), id)) {
+            var newSubAccountEntity = AccountConvert.INSTANCE.toAccountEntity(accountDTO);
+            // 保护核心权限与计费字段，防止越权修改
+            newSubAccountEntity.setAgent(oldSubAccountEntity.getAgent());
+            newSubAccountEntity.setDelete(oldSubAccountEntity.getDelete());
+            newSubAccountEntity.setExpireTime(oldSubAccountEntity.getExpireTime());
+            newSubAccountEntity.setRefresh(oldSubAccountEntity.getRefresh());
+            newSubAccountEntity.setTaskType(oldSubAccountEntity.getTaskType());
+            if (newSubAccountEntity.getConfig() != null && newSubAccountEntity.getConfig().getRogue() == null
+                    && oldSubAccountEntity.getConfig() != null) {
+                newSubAccountEntity.getConfig().setRogue(oldSubAccountEntity.getConfig().getRogue());
             }
+            TaskServiceImpl.ensureProtocolSafeConfig(newSubAccountEntity);
+            accountMapper.updateById(newSubAccountEntity);
         }
     }
 
@@ -196,7 +201,7 @@ public class ProUserServiceImpl implements ProUserService {
         if (subUser == null) {
             return Result.notFound("未找到该用户");
         }
-        if (!subUser.getAgent().equals(id)) {
+        if (!Objects.equals(subUser.getAgent(), id)) {
             return Result.forbidden("无权查看");
         }
         var data = logMapper.selectPage(
@@ -214,20 +219,14 @@ public class ProUserServiceImpl implements ProUserService {
         if (preCheckResult.getCode() != ResponseCodeConstants.SUCCESS) {
             return preCheckResult;
         }
-        dynamicInfo.getFreezeUserInfoMap().get(userID);
-        for (Long worker : dynamicInfo.getWorkUserList()) {
-            if (worker.equals(userID)) {
-                return Result.success("该用户已经在作战中");
-            }
+        if (dynamicInfo.getWorkUserList().contains(userID)) {
+            return Result.success("该用户已经在作战中");
         }
-        for (Long waiter : dynamicInfo.getWaitUserList()) {
-            if (waiter.equals(userID)) {
-                dynamicInfo.getWaitUserList().remove(waiter);
-                dynamicInfo.getWaitUserList().add(0, waiter);
-                return Result.success("插队成功");
-            }
+        if (dynamicInfo.getWaitUserList().contains(userID)) {
+            dynamicInfo.moveWaitUserToFront(userID);
+            return Result.success("插队成功");
         }
-        dynamicInfo.getWaitUserList().add(0, userID);
+        dynamicInfo.moveWaitUserToFront(userID);
         dynamicInfo.setUserSanZero(userID);
         return Result.success("立即作战成功");
     }
@@ -247,84 +246,120 @@ public class ProUserServiceImpl implements ProUserService {
         return cdkService.activateCDK(userID, cdk);
     }
 
+    public Result<String> activateSubUserCdk(Long proUserId, Long userID, String cdk) {
+        var subUser = accountMapper.selectById(userID);
+        if (subUser == null) {
+            return Result.notFound("未找到该用户");
+        }
+        if (!Objects.equals(subUser.getAgent(), proUserId)) {
+            return Result.forbidden("无权操作该账号");
+        }
+        return cdkService.activateCDK(userID, cdk);
+    }
+
     @Override
     public Result<CDKListVO> queryProUserCDKList(Long id) {
         return cdkService.queryCDKList(CDKWrapper.AGENT, id.toString());
     }
 
+    @Transactional(rollbackFor = Exception.class)
     @Override
     public Result<String> createCdkByProUser(Long id, CreateCDKDTO createCDKDTO) {
+        if (createCDKDTO == null || createCDKDTO.getCount() == null || createCDKDTO.getCount() <= 0
+                || createCDKDTO.getParam() == null || createCDKDTO.getParam() <= 0) {
+            return Result.paramError("创建数量和天数必须大于0");
+        }
         var proUser = proUserMapper.selectById(id);
-
         if (proUser == null) {
             return Result.notFound("未找到该用户");
         }
 
-        //检查余额
-        if (proUser.getBalance() < createCDKDTO.getCount() * dailyPrice * createCDKDTO.getParam() * proUser.getDiscount()) {
+        BigDecimal cost = BigDecimal.valueOf(createCDKDTO.getCount())
+                .multiply(BigDecimal.valueOf(dailyPrice))
+                .multiply(BigDecimal.valueOf(createCDKDTO.getParam()))
+                .multiply(BigDecimal.valueOf(proUser.getDiscount()))
+                .setScale(2, RoundingMode.HALF_UP);
+        BigDecimal balance = BigDecimal.valueOf(proUser.getBalance() != null ? proUser.getBalance() : 0.0);
+
+        if (balance.compareTo(cost) < 0) {
             return Result.forbidden("余额不足");
         }
 
-        //扣除余额
-        proUser.setBalance(proUser.getBalance() - createCDKDTO.getCount() * dailyPrice * createCDKDTO.getParam() * proUser.getDiscount());
+        proUser.setBalance(balance.subtract(cost).doubleValue());
         proUserMapper.updateById(proUser);
 
         createCDKDTO.setAgent(id);
         createCDKDTO.setIsAgent(true);
-
         cdkService.createCDK(createCDKDTO);
         return Result.success("创建成功");
     }
 
+    @Transactional(rollbackFor = Exception.class)
     @Override
     public Result<String> renewSubUserDaily(Long id, Long userID, Integer mo) {
+        if (mo == null || mo <= 0) {
+            return Result.paramError("续费月数必须大于0");
+        }
         var proUser = proUserMapper.selectById(id);
         var subUser = accountMapper.selectById(userID);
 
-        if (subUser == null) {
+        if (subUser == null || proUser == null) {
             return Result.notFound("未找到该用户");
         }
-
-        if (proUser == null) {
-            return Result.notFound("未找到该用户");
+        if (!Objects.equals(subUser.getAgent(), id)) {
+            return Result.forbidden("无权操作非名下账号");
         }
 
-        //检查余额
-        if (proUser.getBalance() < mo * 30 * dailyPrice * proUser.getDiscount()) {
+        BigDecimal cost = BigDecimal.valueOf(mo)
+                .multiply(BigDecimal.valueOf(30))
+                .multiply(BigDecimal.valueOf(dailyPrice))
+                .multiply(BigDecimal.valueOf(proUser.getDiscount()))
+                .setScale(2, RoundingMode.HALF_UP);
+        BigDecimal balance = BigDecimal.valueOf(proUser.getBalance() != null ? proUser.getBalance() : 0.0);
+
+        if (balance.compareTo(cost) < 0) {
             return Result.forbidden("余额不足");
         }
 
-        //扣除余额
-        proUser.setBalance(proUser.getBalance() - mo * 30 * dailyPrice * proUser.getDiscount());
+        proUser.setBalance(balance.subtract(cost).doubleValue());
         proUserMapper.updateById(proUser);
 
-        if (subUser.getExpireTime().isAfter(LocalDateTime.now())) {
-            subUser.setExpireTime(subUser.getExpireTime().plusDays(mo * 30));
-        } else {
-            subUser.setExpireTime(LocalDateTime.now().plusDays(mo * 30));
-        }
+        LocalDateTime baseTime = (subUser.getExpireTime() != null && subUser.getExpireTime().isAfter(LocalDateTime.now()))
+                ? subUser.getExpireTime()
+                : LocalDateTime.now();
+        subUser.setExpireTime(baseTime.plusDays((long) mo * 30));
         accountMapper.updateById(subUser);
         return Result.success("续费成功");
     }
 
+    @Transactional(rollbackFor = Exception.class)
     @Override
     public Result<String> createSubUserByProUser(Long id, String name, String account, String password, Long server, Integer days) {
+        if (days == null || days <= 0) {
+            return Result.paramError("创建天数必须大于0");
+        }
         var proUser = proUserMapper.selectById(id);
-        //检查余额
-        if (proUser.getBalance() < days * dailyPrice * proUser.getDiscount()) {
+        if (proUser == null) {
+            return Result.notFound("未找到该代理用户");
+        }
+
+        BigDecimal cost = BigDecimal.valueOf(days)
+                .multiply(BigDecimal.valueOf(dailyPrice))
+                .multiply(BigDecimal.valueOf(proUser.getDiscount()))
+                .setScale(2, RoundingMode.HALF_UP);
+        BigDecimal balance = BigDecimal.valueOf(proUser.getBalance() != null ? proUser.getBalance() : 0.0);
+
+        if (balance.compareTo(cost) < 0) {
             return Result.forbidden("余额不足");
         }
 
-        //检查重复用户
-        if (accountMapper.selectOne(Wrappers.<AccountEntity>lambdaQuery().eq(AccountEntity::getAccount, account)) != null) {
+        if (accountMapper.selectCount(Wrappers.<AccountEntity>lambdaQuery().eq(AccountEntity::getAccount, account)) > 0) {
             return Result.forbidden("该账号已存在，不允许重复创建");
         }
 
-        //扣除余额
-        proUser.setBalance(proUser.getBalance() - days * dailyPrice * proUser.getDiscount());
+        proUser.setBalance(balance.subtract(cost).doubleValue());
         proUserMapper.updateById(proUser);
 
-        //创建用户
         AddAccountDTO addAccountDTO = new AddAccountDTO();
         addAccountDTO.setName(name);
         addAccountDTO.setAccount(account);
@@ -333,8 +368,10 @@ public class ProUserServiceImpl implements ProUserService {
         addAccountDTO.setExpireTime(LocalDateTime.now().plusDays(days));
         addAccountDTO.setAgent(id);
         accountService.addAccount(addAccountDTO);
-        var userId = accountMapper.selectOne(Wrappers.<AccountEntity>lambdaQuery().eq(AccountEntity::getAccount, account)).getId();
-        accountService.forceFightAccount(userId, true);
+        var created = accountMapper.selectOne(Wrappers.<AccountEntity>lambdaQuery().eq(AccountEntity::getAccount, account));
+        if (created != null) {
+            accountService.forceFightAccount(created.getId(), true);
+        }
         return Result.success("创建成功");
     }
 
@@ -358,22 +395,22 @@ public class ProUserServiceImpl implements ProUserService {
         return Result.success(result, "查询成功");
     }
 
-    @NotNull
+    @NonNull
     private Result<String> preCheckSubUser(Long id, Long userID) {
         var subUser = accountMapper.selectById(userID);
         if (subUser == null) {
             return Result.notFound("未找到该用户");
         }
-        if (!subUser.getAgent().equals(id)) {
+        if (!Objects.equals(subUser.getAgent(), id)) {
             return Result.forbidden("无权操作");
         }
-        if (subUser.getExpireTime().isBefore(LocalDateTime.now())) {
+        if (subUser.getExpireTime() != null && subUser.getExpireTime().isBefore(LocalDateTime.now())) {
             return Result.forbidden("该用户已过期");
         }
         return Result.success("检查通过");
     }
 
-    @org.jetbrains.annotations.NotNull
+    @NonNull
     public PageQueryVO<ProUserDTO> getProUserVOPageQueryVO(Page<ProUserEntity> data) {
         var result = new PageQueryVO<ProUserDTO>();
         result.setCurrent(data.getCurrent());

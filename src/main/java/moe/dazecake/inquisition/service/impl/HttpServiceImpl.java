@@ -1,6 +1,7 @@
 package moe.dazecake.inquisition.service.impl;
 
 import com.google.gson.Gson;
+import jakarta.annotation.Resource;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 import moe.dazecake.inquisition.model.dto.http.BiliLoginRes;
@@ -8,7 +9,13 @@ import moe.dazecake.inquisition.model.dto.http.BiliPerLoginRes;
 import moe.dazecake.inquisition.model.dto.http.OfficialLoginRes;
 import moe.dazecake.inquisition.service.intf.HttpService;
 import moe.dazecake.inquisition.utils.Encoder;
-import okhttp3.*;
+import okhttp3.FormBody;
+import okhttp3.Headers;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
 import org.springframework.stereotype.Service;
 
 import javax.crypto.Cipher;
@@ -16,7 +23,12 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyFactory;
 import java.security.interfaces.RSAPublicKey;
 import java.security.spec.X509EncodedKeySpec;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Objects;
 import java.util.regex.Pattern;
 
 @Slf4j
@@ -24,79 +36,73 @@ import java.util.regex.Pattern;
 public class HttpServiceImpl implements HttpService {
 
     public static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
+    private static final Gson GSON = new Gson();
+    private static final Pattern PEM_PATTERN = Pattern.compile("(?m)(?s)^---*BEGIN.*---*$(.*)^---*END.*---*$.*");
 
-    OkHttpClient client = new OkHttpClient();
+    private static final Map<String, String> BILI_HEADERS = Map.of(
+            "User-Agent", "Mozilla/5.0 BSGameSDK",
+            "Host", "line1-sdk-center-login-sh.biligame.net",
+            "Content-Type", "application/x-www-form-urlencoded"
+    );
 
-    Gson gson = new Gson();
+    @Resource
+    private OkHttpClient client;
 
-    HashMap<String, String> params = new HashMap<>() {
-        {
-            put("apk_sign", "4502a02a00395dec05a4134ad593224d");
-            put("app_id", "952");
-            put("app_ver", "1.8.01");
-            put("game_id", "952");
-            put("merchant_id", "328");
-            put("server_id", "1178");
-            put("timestamp", "");
-            put("version", "3");
-        }
-    };
-
-    HashMap<String, String> headers = new HashMap<>() {
-        {
-            put("User-Agent", "Mozilla/5.0 BSGameSDK");
-            put("Host", "line1-sdk-center-login-sh.biligame.net");
-            put("Content-Type", "application/x-www-form-urlencoded");
-        }
-    };
-
-    @SneakyThrows
-    private String getPass(String password) {
+    private Map<String, String> newBaseBiliParams() {
+        Map<String, String> params = new HashMap<>();
+        params.put("apk_sign", "4502a02a00395dec05a4134ad593224d");
+        params.put("app_id", "952");
+        params.put("app_ver", "1.8.01");
+        params.put("game_id", "952");
+        params.put("merchant_id", "328");
+        params.put("server_id", "1178");
         params.put("timestamp", String.valueOf(System.currentTimeMillis()));
-        params.put("cipher_type", "bili_login_rsa");
-        Request request = new Request.Builder()
-                .url("https://line1-sdk-center-login-sh.biligame.net/api/external/issue/cipher/v3")
-                .headers(Headers.of(headers))
-                .post(execParam())
-                .build();
-        try (Response response = client.newCall(request).execute()) {
-            var res = gson.fromJson(
-                    Objects.requireNonNull(response.body()).string(), BiliPerLoginRes.class);
-            var hash = res.getHash();
-            params.remove("cipher_type");
-            if (hash != null) {
-                var rsa = res.getCipher_key();
-                return RsaEncrypt(hash + password, rsa);
-            } else {
-                return "";
-            }
-        }
+        params.put("version", "3");
+        return params;
     }
 
     @SneakyThrows
-    private RequestBody execParam() {
+    private String getPass(String password) {
+        Map<String, String> params = newBaseBiliParams();
+        params.put("cipher_type", "bili_login_rsa");
+        Request request = new Request.Builder()
+                .url("https://line1-sdk-center-login-sh.biligame.net/api/external/issue/cipher/v3")
+                .headers(Headers.of(BILI_HEADERS))
+                .post(execParam(params))
+                .build();
+        try (Response response = client.newCall(request).execute()) {
+            if (response.body() == null) {
+                return "";
+            }
+            var res = GSON.fromJson(response.body().string(), BiliPerLoginRes.class);
+            var hash = res != null ? res.getHash() : null;
+            if (hash != null) {
+                return rsaEncrypt(hash + password, res.getCipher_key());
+            }
+            return "";
+        }
+    }
+
+    private RequestBody execParam(Map<String, String> params) {
         FormBody.Builder builder = new FormBody.Builder();
         ArrayList<String> keys = new ArrayList<>(params.keySet());
         Collections.sort(keys);
 
         StringBuilder sign = new StringBuilder();
         for (String key : keys) {
-            builder.add(key, params.get(key));
-            sign.append(params.get(key));
+            String value = Objects.requireNonNullElse(params.get(key), "");
+            builder.add(key, value);
+            sign.append(value);
         }
-        builder.add("sign", HashString(sign.toString()));
-
+        builder.add("sign", Encoder.MD5(sign + "8783abfb533544c59e598cddc933d1bf"));
         return builder.build();
     }
 
-    private String HashString(String str) {
-        return Encoder.MD5(str + "8783abfb533544c59e598cddc933d1bf");
-    }
-
     @SneakyThrows
-    private String RsaEncrypt(String plain, String publicKey) {
-        Pattern parse = Pattern.compile("(?m)(?s)^---*BEGIN.*---*$(.*)^---*END.*---*$.*");
-        byte[] decoded = Base64.getDecoder().decode(parse.matcher(publicKey).replaceFirst("$1").replace("\n", ""));
+    private String rsaEncrypt(String plain, String publicKey) {
+        byte[] decoded = Base64.getDecoder().decode(
+                PEM_PATTERN.matcher(publicKey).replaceFirst("$1").replace("\n", "").replace("\r", "")
+        );
         RSAPublicKey pubKey = (RSAPublicKey) KeyFactory.getInstance("RSA")
                 .generatePublic(new X509EncodedKeySpec(decoded));
         Cipher cipher = Cipher.getInstance("RSA");
@@ -104,42 +110,49 @@ public class HttpServiceImpl implements HttpService {
         return Base64.getEncoder().encodeToString(cipher.doFinal(plain.getBytes(StandardCharsets.UTF_8)));
     }
 
-    @SneakyThrows
     @Override
     public boolean isOfficialAccountWork(String phone, String password) {
+        String bodyJson = GSON.toJson(Map.of(
+                "password", Objects.requireNonNullElse(password, ""),
+                "phone", Objects.requireNonNullElse(phone, "")
+        ));
         Request request = new Request.Builder()
                 .url("https://as.hypergryph.com/user/auth/v1/token_by_phone_password")
-                .post(RequestBody.create(
-                        "{\"password\":\"" + password + "\",\"phone\":\"" + phone + "\"}", JSON))
+                .post(RequestBody.create(bodyJson, JSON))
                 .build();
         try (Response response = client.newCall(request).execute()) {
-            var res = gson.fromJson(
-                    Objects.requireNonNull(response.body()).string(), OfficialLoginRes.class);
-            return res.getStatus() == 0;
+            if (response.body() == null) {
+                return false;
+            }
+            var res = GSON.fromJson(response.body().string(), OfficialLoginRes.class);
+            return res != null && res.getStatus() == 0;
         } catch (Exception e) {
+            log.warn("【官服校验】 请求异常: {}", e.getMessage());
             return false;
         }
     }
 
-    @SneakyThrows
     @Override
     public boolean isBiliAccountWork(String account, String password) {
-        params.put("pwd", getPass(password));
-        params.put("timestamp", String.valueOf(System.currentTimeMillis()));
-        params.put("user_id", account);
-        Request request = new Request.Builder()
-                .url("https://line1-sdk-center-login-sh.biligame.net/api/external/login/v3")
-                .headers(Headers.of(headers))
-                .post(execParam())
-                .build();
-        try (Response response = client.newCall(request).execute()) {
-            var res = gson.fromJson(
-                    Objects.requireNonNull(response.body()).string(), BiliLoginRes.class);
-            return res.getCode() == 0;
+        try {
+            Map<String, String> params = newBaseBiliParams();
+            params.put("pwd", getPass(password));
+            params.put("user_id", Objects.requireNonNullElse(account, ""));
+            Request request = new Request.Builder()
+                    .url("https://line1-sdk-center-login-sh.biligame.net/api/external/login/v3")
+                    .headers(Headers.of(BILI_HEADERS))
+                    .post(execParam(params))
+                    .build();
+            try (Response response = client.newCall(request).execute()) {
+                if (response.body() == null) {
+                    return false;
+                }
+                var res = GSON.fromJson(response.body().string(), BiliLoginRes.class);
+                return res != null && res.getCode() == 0;
+            }
         } catch (Exception e) {
+            log.warn("【B服校验】 请求异常: {}", e.getMessage());
             return false;
         }
-
     }
-
 }

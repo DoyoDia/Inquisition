@@ -1,7 +1,9 @@
 package moe.dazecake.inquisition.filter;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
-import com.google.gson.Gson;
+import jakarta.annotation.Resource;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
 import moe.dazecake.inquisition.annotation.Login;
 import moe.dazecake.inquisition.annotation.ProKey;
@@ -10,17 +12,12 @@ import moe.dazecake.inquisition.annotation.UserLogin;
 import moe.dazecake.inquisition.mapper.ProUserMapper;
 import moe.dazecake.inquisition.model.entity.ProUserEntity;
 import moe.dazecake.inquisition.utils.JWTUtils;
-import moe.dazecake.inquisition.utils.RequestWrapper;
-import org.jetbrains.annotations.NotNull;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.lang.NonNull;
 import org.springframework.stereotype.Component;
 import org.springframework.web.method.HandlerMethod;
 import org.springframework.web.servlet.HandlerInterceptor;
 
-import javax.annotation.Resource;
-import javax.servlet.http.HttpServletRequest;
-import javax.servlet.http.HttpServletResponse;
-import java.util.Map;
 import java.util.Objects;
 
 @Slf4j
@@ -34,41 +31,29 @@ public class JwtTokenInterceptor implements HandlerInterceptor {
     private boolean devMode;
 
     @Override
-    public boolean preHandle(@NotNull HttpServletRequest request, @NotNull HttpServletResponse response,
-                             @NotNull Object handler) {
-
-        RequestWrapper requestWrapper = new RequestWrapper(request);
-        if (requestWrapper.getContentType() != null && requestWrapper.getContentType().contains("application/json")) {
-            // 包装原始请求
-            String requestBody = requestWrapper.getBody();
-            try {
-                //尝试解析JSON
-                new Gson().fromJson(requestBody, Map.class);
-            } catch (Exception ex) {
-                // 解析失败，获取原始JSON数据
-                log.warn("无法解析JSON： \n"+ requestBody);
-            }
-        }
-
-        if (!(handler instanceof HandlerMethod)) {
+    public boolean preHandle(@NonNull HttpServletRequest request, @NonNull HttpServletResponse response,
+                             @NonNull Object handler) {
+        if (!(handler instanceof HandlerMethod method)) {
             return true;
         }
 
-        //开发模式跳过jwt检查
         if (devMode) {
             return true;
         }
 
-        String token = request.getHeader("Authorization");
-        if (token != null && token.length() > 7) {
-            token = token.substring(7);
+        String rawHeader = request.getHeader("Authorization");
+        String token = null;
+        if (rawHeader != null && rawHeader.startsWith("Bearer ") && rawHeader.length() > 7) {
+            token = rawHeader.substring(7).trim();
         }
 
-        HandlerMethod method = (HandlerMethod) handler;
-
-        //ProKey验证
+        // ProKey验证
         var proKey = method.getMethod().getAnnotation(ProKey.class);
         if (proKey != null) {
+            if (token == null || token.isBlank()) {
+                response.setStatus(403);
+                return false;
+            }
             var proUser = proUserMapper.selectOne(
                     Wrappers.<ProUserEntity>lambdaQuery()
                             .eq(ProUserEntity::getAuthorization, token)
@@ -80,42 +65,36 @@ public class JwtTokenInterceptor implements HandlerInterceptor {
             }
         }
 
-        //管理员登陆验证
+        // 管理员登录验证
         var login = method.getMethod().getAnnotation(Login.class);
         if (login != null) {
-            if (JWTUtils.verifyToken(token) && Objects.equals(JWTUtils.getType(Objects.requireNonNull(token)),
-                    "admin")) {
+            if (token != null && JWTUtils.verifyToken(token) && Objects.equals(JWTUtils.getType(token), "admin")) {
                 return true;
-            } else {
-                response.setStatus(401);
-                return false;
             }
+            response.setStatus(401);
+            return false;
         }
 
-        //高级用户登陆验证
+        // 高级用户登录验证
         var proUserLogin = method.getMethod().getAnnotation(ProUserLogin.class);
         if (proUserLogin != null) {
-            if (JWTUtils.verifyToken(token) && Objects.equals(JWTUtils.getType(Objects.requireNonNull(token)),
-                    "proUser")) {
+            if (token != null && JWTUtils.verifyToken(token) && Objects.equals(JWTUtils.getType(token), "proUser")) {
                 return true;
-            } else {
-                response.setStatus(401);
-                return false;
             }
+            response.setStatus(401);
+            return false;
         }
 
-        //用户登陆验证
+        // 用户登录验证
         var userLogin = method.getMethod().getAnnotation(UserLogin.class);
         if (userLogin != null) {
-            if (JWTUtils.verifyToken(token) && Objects.equals(JWTUtils.getType(Objects.requireNonNull(token)),
-                    "user")) {
+            if (token != null && JWTUtils.verifyToken(token) && Objects.equals(JWTUtils.getType(token), "user")) {
                 return true;
-            } else {
-                response.setStatus(401);
-                return false;
             }
+            response.setStatus(401);
+            return false;
         }
+
         return true;
     }
-
 }

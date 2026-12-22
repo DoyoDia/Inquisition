@@ -2,6 +2,7 @@ package moe.dazecake.inquisition.controller;
 
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import moe.dazecake.inquisition.annotation.Login;
 import moe.dazecake.inquisition.model.dto.account.AccountDTO;
@@ -14,7 +15,6 @@ import moe.dazecake.inquisition.utils.DynamicInfo;
 import moe.dazecake.inquisition.utils.Result;
 import org.springframework.web.bind.annotation.*;
 
-import javax.annotation.Resource;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -33,7 +33,7 @@ public class TaskController {
 
     @Operation(summary = "获取任务")
     @GetMapping("/getTask")
-    public synchronized Result<AccountDTO> getTask(String deviceToken) {
+    public Result<AccountDTO> getTask(String deviceToken) {
         return taskService.getTask(deviceToken);
     }
 
@@ -81,7 +81,7 @@ public class TaskController {
     @Operation(summary = "查询已冻结任务列表")
     @GetMapping("/showFreezeTaskList")
     public Result<HashMap<Long, LocalDateTime>> showFreezeTaskList() {
-        return Result.success(dynamicInfo.getFreezeUserInfoMap(), "查询成功");
+        return Result.success(new HashMap<>(dynamicInfo.getFreezeUserInfoMap()), "查询成功");
     }
 
     @Login
@@ -104,5 +104,4 @@ public class TaskController {
     public Result<String> forceUnlockTaskList() {
         return taskService.forceUnlockTaskList();
     }
-
 }

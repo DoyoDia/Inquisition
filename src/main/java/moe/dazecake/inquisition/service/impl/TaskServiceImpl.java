@@ -1,6 +1,7 @@
 package moe.dazecake.inquisition.service.impl;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import moe.dazecake.inquisition.mapper.AccountMapper;
 import moe.dazecake.inquisition.mapper.DeviceMapper;
@@ -8,27 +9,38 @@ import moe.dazecake.inquisition.mapper.mapstruct.AccountConvert;
 import moe.dazecake.inquisition.model.dto.account.AccountDTO;
 import moe.dazecake.inquisition.model.dto.log.AddLogDTO;
 import moe.dazecake.inquisition.model.entity.AccountEntity;
+import moe.dazecake.inquisition.model.entity.ActivationDateSet.ActivateConfig;
+import moe.dazecake.inquisition.model.entity.ActivationDateSet.ActivationDate;
+import moe.dazecake.inquisition.model.entity.ConfigEntitySet.ConfigEntity;
+import moe.dazecake.inquisition.model.entity.ConfigEntitySet.Daily;
+import moe.dazecake.inquisition.model.entity.ConfigEntitySet.Operator;
+import moe.dazecake.inquisition.model.entity.ConfigEntitySet.Rogue;
+import moe.dazecake.inquisition.model.entity.ConfigEntitySet.Skip;
 import moe.dazecake.inquisition.model.entity.DeviceEntity;
 import moe.dazecake.inquisition.model.local.UserSan;
+import moe.dazecake.inquisition.model.local.WorkUser;
 import moe.dazecake.inquisition.service.intf.TaskService;
 import moe.dazecake.inquisition.utils.DynamicInfo;
 import moe.dazecake.inquisition.utils.Result;
 import moe.dazecake.inquisition.utils.TimeUtil;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.web.util.HtmlUtils;
 
-import javax.annotation.Resource;
+import java.time.DayOfWeek;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.Calendar;
-import java.util.Iterator;
-import java.util.Map;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
-import java.util.stream.Collectors;
+import java.util.concurrent.locks.ReentrantLock;
 
 @Slf4j
 @Service
 public class TaskServiceImpl implements TaskService {
+
+    private final ReentrantLock dispatchLock = new ReentrantLock();
 
     @Resource
     DeviceMapper deviceMapper;
@@ -57,44 +69,84 @@ public class TaskServiceImpl implements TaskService {
     @Value("${spring.mail.to:}")
     String to;
 
-    @Value("${wx-pusher.enable:false}")
-    boolean enableWxPusher;
-
+    /**
+     * 保证下发给 ArkLightsPlus (速通) 的 config 结构完整无空值，
+     * 防止 cloud.lua 在 str2int(config.rogue.*) 处触发 Lua 崩溃。
+     */
+    public static void ensureProtocolSafeConfig(AccountEntity account) {
+        if (account == null) {
+            return;
+        }
+        if (account.getConfig() == null) {
+            account.setConfig(new ConfigEntity());
+        }
+        if (account.getConfig().getDaily() == null) {
+            account.getConfig().setDaily(new Daily());
+        }
+        if (account.getConfig().getRogue() == null) {
+            account.getConfig().setRogue(new Rogue());
+        }
+        Rogue rogue = account.getConfig().getRogue();
+        if (rogue.getOperator() == null) {
+            rogue.setOperator(new Operator(-1, 99, 1));
+        }
+        if (rogue.getSkip() == null) {
+            rogue.setSkip(new Skip(false, true, false, true, true, true));
+        }
+        if (account.getServer() == null) {
+            account.setServer(0L);
+        }
+        if (account.getTaskType() == null || account.getTaskType().isBlank()) {
+            account.setTaskType("daily");
+        }
+    }
 
     @Override
     public Result<AccountDTO> getTask(String deviceToken) {
-        //设备合法性检查
-        if (deviceMapper.selectOne(Wrappers.<DeviceEntity>lambdaQuery()
-                .eq(DeviceEntity::getDeviceToken, deviceToken)) == null) {
+        // 设备合法性检查（过滤已逻辑删除的设备）
+        if (deviceToken == null || deviceToken.isBlank() || deviceMapper.selectOne(Wrappers.<DeviceEntity>lambdaQuery()
+                .eq(DeviceEntity::getDeviceToken, deviceToken)
+                .eq(DeviceEntity::getDelete, 0)) == null) {
             return Result.unauthorized("设备未授权");
         }
 
-        //重复请求检查
-        for (Long worker : dynamicInfo.getWorkUserList()) {
-            if (dynamicInfo.getWorkUserInfoMap().get(worker).getDeviceToken().equals(deviceToken)) {
-                return Result.repeatSuccess(AccountConvert.INSTANCE.toAccountDTO(accountMapper.selectById(worker)), "重复获取");
+        dispatchLock.lock();
+        try {
+            // 重复请求检查
+            Long existingWorker = dynamicInfo.getUserIdByDeviceToken(deviceToken);
+            if (existingWorker != null) {
+                AccountEntity workerAccount = accountMapper.selectById(existingWorker);
+                if (workerAccount != null) {
+                    ensureProtocolSafeConfig(workerAccount);
+                    return Result.repeatSuccess(AccountConvert.INSTANCE.toAccountDTO(workerAccount), "重复获取");
+                }
+                dynamicInfo.removeWorkUser(existingWorker);
             }
-        }
 
-        //任务上锁
-        if (!dynamicInfo.getWaitUserList().isEmpty()) {
-            var account = new AccountEntity();
+            if (dynamicInfo.getWaitUserList().isEmpty()) {
+                return Result.success("待分配队列为空");
+            }
 
-            //检查任务是否达到下发标准
-            var iterator = dynamicInfo.getWaitUserList().iterator();
-            var hit = false;
-            while (iterator.hasNext()) {
-                account = accountMapper.selectById(iterator.next());
-
-                //时间检查，不在激活区间则跳转到下一个判断
-                if (!checkActivationTime(account)) {
-                    iterator.remove();
+            AccountEntity selected = null;
+            List<Long> waitSnapshot = new ArrayList<>(dynamicInfo.getWaitUserList());
+            for (Long accountId : waitSnapshot) {
+                AccountEntity account = accountMapper.selectById(accountId);
+                if (account == null || Integer.valueOf(1).equals(account.getDelete())
+                        || Integer.valueOf(1).equals(account.getFreeze())) {
+                    dynamicInfo.getWaitUserList().removeIf(id -> Objects.equals(id, accountId));
                     continue;
                 }
 
-                //B服限制检查
-                if (account.getServer() == 1 && account.getBLimitDevice().size() != 0) {
-                    var usedDeviceToken = account.getBLimitDevice().get(0);
+                // 时间检查，不在激活区间则移出等待队列
+                if (!checkActivationTime(account)) {
+                    dynamicInfo.getWaitUserList().removeIf(id -> Objects.equals(id, accountId));
+                    continue;
+                }
+
+                // B服限制检查
+                if (Long.valueOf(1L).equals(account.getServer())
+                        && account.getBLimitDevice() != null && !account.getBLimitDevice().isEmpty()) {
+                    String usedDeviceToken = account.getBLimitDevice().get(0);
                     if (!Objects.equals(usedDeviceToken, deviceToken)) {
                         if (dynamicInfo.getDeviceStatusMap().containsKey(usedDeviceToken)) {
                             continue;
@@ -105,47 +157,42 @@ public class TaskServiceImpl implements TaskService {
                     }
                 }
 
-                //重复分配任务检查
-                AccountEntity finalAccount = account;
-                if (dynamicInfo.getWorkUserList().stream()
-                        .anyMatch(worker -> worker.equals(finalAccount.getId()))) {
-                    iterator.remove();
+                // 重复分配任务检查
+                if (dynamicInfo.getWorkUserList().contains(account.getId())) {
+                    dynamicInfo.getWaitUserList().removeIf(id -> Objects.equals(id, accountId));
                     continue;
                 }
 
-                //冻结判断，不处于冻结状态则返回任务
+                // 冷却判断，不处于冷却状态则命中
                 if (!checkFreeze(account)) {
-                    hit = true;
+                    selected = account;
                     break;
                 }
             }
 
-            //检查是已经遍历完整个列表
-            if (!hit) {
-                //没有可用的任务
+            if (selected == null) {
                 return Result.success("没有可用的任务");
             }
 
-            //任务上锁，同时分配强制超时期限
-            lockTask(deviceToken, account);
+            ensureProtocolSafeConfig(selected);
 
-            //记录日志
-            log(deviceToken, account, "INFO", "任务开始", "任务开始", null);
+            // 任务上锁，同时分配强制超时期限
+            lockTask(deviceToken, selected);
 
-            //推送消息
-            messageService.push(account, "任务开始", "请勿强行顶号，强行顶号将导致轮空");
+            // 移出等待队列
+            Long selectedId = selected.getId();
+            dynamicInfo.getWaitUserList().removeIf(id -> Objects.equals(id, selectedId));
 
-            //移出等待队列
-            iterator.remove();
+            // 理智归零
+            dynamicInfo.setUserSanZero(selectedId);
 
-            //理智归零
-            dynamicInfo.setUserSanZero(account.getId());
+            // 记录日志 & 异步推送消息
+            log(deviceToken, selected, "INFO", "任务开始", "任务开始", null);
+            messageService.push(selected, "任务开始", "请勿强行顶号，强行顶号将导致轮空");
 
-
-            return Result.success(AccountConvert.INSTANCE.toAccountDTO(account), "获取成功");
-
-        } else {
-            return Result.success("待分配队列为空");
+            return Result.success(AccountConvert.INSTANCE.toAccountDTO(selected), "获取成功");
+        } finally {
+            dispatchLock.unlock();
         }
     }
 
@@ -158,46 +205,64 @@ public class TaskServiceImpl implements TaskService {
 
         var account = accountMapper.selectById(id);
         if (account == null) {
+            dynamicInfo.removeWorkUser(id);
             return Result.success("任务不存在");
         }
 
-        //检查B服限制新增设备
-        if (account.getServer() == 1 && account.getBLimitDevice().size() == 0) {
-            account.getBLimitDevice().add(deviceToken);
-            accountMapper.updateById(account);
+        // 检查B服限制新增设备
+        if (Long.valueOf(1L).equals(account.getServer())) {
+            if (account.getBLimitDevice() == null) {
+                account.setBLimitDevice(new ArrayList<>());
+            }
+            if (account.getBLimitDevice().isEmpty()) {
+                account.getBLimitDevice().add(deviceToken);
+                accountMapper.updateById(account);
+            }
         }
 
-        //记录日志
+        // 记录日志
         log(deviceToken, account, "INFO", "任务完成", "请查看上一条日志以查看状态", imageUrl);
 
-        //推送消息
-        messageService.push(account, "任务完成", "任务完成，可登陆面板查看作战结果");
+        // 异步推送用户通知（含截图链接）
+        messageService.push(account, "任务完成", "任务完成，可登陆面板查看作战结果", imageUrl);
 
-        //管理员推送消息推送
-        if (account.getTaskType().equals("rogue") || account.getTaskType().equals("rogue2") && enableMail) {
-            //发送邮件通知
-            String msg = "<p>肉鸽任务已完成<p>\n" +
-                    "<p>用户名称: " + account.getName() + "<p>\n" +
-                    "<p>用户账号: " + account.getAccount() + "<p>\n" +
-                    "<p>服务器: " + account.getServer() + "<p>\n" +
-                    "<img src=\"" + imageUrl + "\" alt=\"screenshots\">";
-            emailService.sendHtmlMail(to, "肉鸽任务完成", msg);
+        // 管理员推送（修复 || 与 && 优先级 Bug，同时推送邮件与飞书 Webhook）
+        String taskType = account.getTaskType();
+        if ("rogue".equals(taskType) || "rogue2".equals(taskType)) {
+            if (enableMail && to != null && !to.isBlank()) {
+                String msg = buildSafeHtmlNotice("肉鸽任务已完成", account, imageUrl);
+                emailService.sendHtmlMail(to, "肉鸽任务完成", msg);
+            }
+            messageService.pushAdmin("肉鸽任务完成",
+                    "用户名称: " + account.getName() + "\n用户账号: " + account.getAccount() + "\n服务器: " + account.getServer(),
+                    imageUrl);
         }
 
-        if (account.getTaskType().equals("sand_fire") && enableMail) {
-            //发送邮件通知
-            String msg = "<p>生息演算任务已完成<p>\n" +
-                    "<p>用户名称: " + account.getName() + "<p>\n" +
-                    "<p>用户账号: " + account.getAccount() + "<p>\n" +
-                    "<p>服务器: " + account.getServer() + "<p>\n" +
-                    "<img src=\"" + imageUrl + "\" alt=\"screenshots\">";
-            emailService.sendHtmlMail(to, "生息演算任务完成", msg);
+        if ("sand_fire".equals(taskType)) {
+            if (enableMail && to != null && !to.isBlank()) {
+                String msg = buildSafeHtmlNotice("生息演算任务已完成", account, imageUrl);
+                emailService.sendHtmlMail(to, "生息演算任务完成", msg);
+            }
+            messageService.pushAdmin("生息演算任务完成",
+                    "用户名称: " + account.getName() + "\n用户账号: " + account.getAccount() + "\n服务器: " + account.getServer(),
+                    imageUrl);
         }
 
-        //移除队列
+        // 移除队列
         dynamicInfo.removeWorkUser(account.getId());
 
         return Result.success("success");
+    }
+
+    private String buildSafeHtmlNotice(String heading, AccountEntity account, String imageUrl) {
+        String safeName = HtmlUtils.htmlEscape(Objects.requireNonNullElse(account.getName(), ""));
+        String safeAcc = HtmlUtils.htmlEscape(Objects.requireNonNullElse(account.getAccount(), ""));
+        String safeImg = HtmlUtils.htmlEscape(Objects.requireNonNullElse(imageUrl, ""));
+        return "<p>" + heading + "</p>\n"
+                + "<p>用户名称: " + safeName + "</p>\n"
+                + "<p>用户账号: " + safeAcc + "</p>\n"
+                + "<p>服务器: " + account.getServer() + "</p>\n"
+                + (safeImg.startsWith("http") ? "<img src=\"" + safeImg + "\" alt=\"screenshots\">" : "");
     }
 
     @Override
@@ -209,314 +274,171 @@ public class TaskServiceImpl implements TaskService {
 
         var account = accountMapper.selectById(id);
         if (account == null) {
+            dynamicInfo.removeWorkUser(id);
             return Result.success("任务不存在");
         }
 
-        //记录日志
-        log(deviceToken, account, "WARN", "任务失败", "任务失败,请查看上一条日志检查原因: " + type, imageUrl);
+        String safeType = Objects.requireNonNullElse(type, "");
 
-        //移除队列
+        // 记录日志
+        log(deviceToken, account, "WARN", "任务失败", "任务失败,请查看上一条日志检查原因: " + safeType, imageUrl);
+
+        // 移除队列
         dynamicInfo.removeWorkUser(account.getId());
 
-        //异常处理
-        errorHandle(account, deviceToken, type);
+        // 异常处理
+        errorHandle(account, deviceToken, safeType);
 
-        //推送消息
-        messageService.push(account, "任务失败", "任务失败，请登陆面板查看失败原因");
+        // 推送消息（含截图链接）
+        messageService.push(account, "任务失败", "任务失败，请登陆面板查看失败原因" + (safeType.isBlank() ? "" : "（" + safeType + "）"), imageUrl);
 
         return Result.success("success");
     }
 
     @Override
     public Result<String> tempInsertTask(Long id) {
-        Result<String> result = new Result<>();
-
-        dynamicInfo.getWaitUserList().forEach(account -> {
-            if (account.equals(id)) {
-                dynamicInfo.getWaitUserList().remove(account);
-                dynamicInfo.getWaitUserList().add(0, account);
-            }
-        });
-
-        return result.setCode(200)
-                .setMsg("插队成功")
-                .setData(null);
+        if (id == null) {
+            return Result.paramError("账号ID不能为空");
+        }
+        if (dynamicInfo.getWaitUserList().contains(id)) {
+            dynamicInfo.moveWaitUserToFront(id);
+        }
+        return Result.success("插队成功");
     }
 
     @Override
     public Result<String> tempRemoveTask(Long id) {
-        Result<String> result = new Result<>();
-
-        for (Long waiter : dynamicInfo.getWaitUserList()) {
-            if (Objects.equals(waiter, id)) {
-                forceHaltTask(id);
-                return result.setCode(200)
-                        .setMsg("成功移出队列")
-                        .setData(null);
-            }
+        if (id != null && dynamicInfo.getWaitUserList().contains(id)) {
+            forceHaltTask(id);
+            return Result.success("成功移出队列");
         }
-
-        return result.setCode(404)
-                .setMsg("未找到该账号")
-                .setData(null);
+        return Result.notFound("未找到该账号");
     }
 
     @Override
     public Result<String> forceLoadAllTask() {
-        dynamicInfo.getWaitUserList().clear();
-        dynamicInfo.getWaitUserList().addAll(
-                accountMapper.selectList(
-                        Wrappers.<AccountEntity>lambdaQuery()
-                                .eq(AccountEntity::getDelete, 0)
-                                .eq(AccountEntity::getFreeze, 0)
-                                .eq(AccountEntity::getTaskType, "daily")
-                                .ge(AccountEntity::getExpireTime, LocalDateTime.now())
-                ).stream().map(AccountEntity::getId).collect(Collectors.toList())
-        );
+        dispatchLock.lock();
+        try {
+            List<Long> ids = accountMapper.selectList(
+                    Wrappers.<AccountEntity>lambdaQuery()
+                            .eq(AccountEntity::getDelete, 0)
+                            .eq(AccountEntity::getFreeze, 0)
+                            .eq(AccountEntity::getTaskType, "daily")
+                            .ge(AccountEntity::getExpireTime, LocalDateTime.now())
+            ).stream().map(AccountEntity::getId).toList();
 
-        //记录日志
+            dynamicInfo.getWaitUserList().clear();
+            dynamicInfo.getWaitUserList().addAll(ids);
+        } finally {
+            dispatchLock.unlock();
+        }
+
         logService.logInfo("任务列表刷新", "管理员强制刷新了任务队列");
-
-        return new Result<String>().setCode(200)
-                .setMsg("载入成功")
-                .setData(null);
+        return Result.success("载入成功");
     }
 
     @Override
     public Result<String> forceUnlockOneTask(String deviceToken) {
-        forceHaltTask(dynamicInfo.getUserIdByDeviceToken(deviceToken));
-
-        return new Result<String>().setCode(200)
-                .setMsg("解锁成功")
-                .setData(null);
+        Long userId = dynamicInfo.getUserIdByDeviceToken(deviceToken);
+        if (userId != null) {
+            forceHaltTask(userId);
+        }
+        return Result.success("解锁成功");
     }
 
     @Override
     public Result<String> forceUnlockTaskList() {
-        dynamicInfo.getWorkUserList().clear();
-        dynamicInfo.getAllWorkUserInfo().clear();
+        dispatchLock.lock();
+        try {
+            for (WorkUser workUser : dynamicInfo.getWorkUserInfoMap().values()) {
+                if (workUser.getDeviceToken() != null && !dynamicInfo.getHaltList().contains(workUser.getDeviceToken())) {
+                    dynamicInfo.getHaltList().add(workUser.getDeviceToken());
+                }
+            }
+            dynamicInfo.getWorkUserList().clear();
+            dynamicInfo.getWorkUserInfoMap().clear();
+        } finally {
+            dispatchLock.unlock();
+        }
 
-        //记录日志
         logService.logInfo("强制解锁", "管理员强制解锁释放整个上锁队列");
-
         return Result.success("强制解锁成功");
     }
 
-    //检查是否处于时间激活区间，如果是，则返回true，否则返回false
     @Override
     public boolean checkActivationTime(AccountEntity account) {
-        int dayOfWeek = Calendar.getInstance().get(Calendar.DAY_OF_WEEK) - 1;
-
-        switch (dayOfWeek) {
-            case 1:
-                if (account.getActive().getMonday().isEnable()) {
-
-                    if (account.getActive().getMonday().getDetail().isEmpty()) {
-                        break;
-                    } else {
-                        //遍历非激活时间区间
-                        for (int i1 = 0; i1 < account.getActive().getMonday().getDetail().size(); i1++) {
-                            String[] time = account.getActive().getMonday().getDetail().get(i1).split("-");
-
-                            //处于非激活时间内
-                            if (TimeUtil.isInTime(time[0], time[1])) {
-                                //不通过
-                                return false;
-                            }
-                        }
-                    }
-
-                } else {
+        if (account == null || account.getActive() == null) {
+            return true;
+        }
+        ActivationDate active = account.getActive();
+        DayOfWeek dayOfWeek = LocalDate.now().getDayOfWeek();
+        ActivateConfig config = switch (dayOfWeek) {
+            case MONDAY -> active.getMonday();
+            case TUESDAY -> active.getTuesday();
+            case WEDNESDAY -> active.getWednesday();
+            case THURSDAY -> active.getThursday();
+            case FRIDAY -> active.getFriday();
+            case SATURDAY -> active.getSaturday();
+            case SUNDAY -> active.getSunday();
+        };
+        if (config == null) {
+            return true;
+        }
+        if (!config.isEnable()) {
+            return false;
+        }
+        if (config.getDetail() != null && !config.getDetail().isEmpty()) {
+            for (String range : config.getDetail()) {
+                if (range == null || !range.contains("-")) {
+                    continue;
+                }
+                String[] time = range.split("-");
+                if (time.length == 2 && TimeUtil.isInTime(time[0].trim(), time[1].trim())) {
                     return false;
                 }
-                break;
-            case 2:
-                if (account.getActive().getTuesday().isEnable()) {
-
-                    if (account.getActive().getTuesday().getDetail().isEmpty()) {
-                        break;
-                    } else {
-                        //遍历非激活时间区间
-                        for (int i1 = 0; i1 < account.getActive().getTuesday().getDetail().size(); i1++) {
-                            String[] time = account.getActive().getTuesday().getDetail().get(i1).split("-");
-
-                            //处于非激活时间内
-                            if (TimeUtil.isInTime(time[0], time[1])) {
-                                //不通过
-                                return false;
-                            }
-                        }
-                    }
-
-                } else {
-                    return false;
-                }
-                break;
-            case 3:
-                if (account.getActive().getWednesday().isEnable()) {
-
-                    if (account.getActive().getWednesday().getDetail().isEmpty()) {
-                        break;
-                    } else {
-                        //遍历非激活时间区间
-                        for (int i1 = 0; i1 < account.getActive().getWednesday().getDetail().size(); i1++) {
-                            String[] time = account.getActive().getWednesday().getDetail().get(i1).split("-");
-
-                            //处于非激活时间内
-                            if (TimeUtil.isInTime(time[0], time[1])) {
-                                //不通过
-                                return false;
-                            }
-                        }
-                    }
-
-                } else {
-                    return false;
-                }
-                break;
-            case 4:
-                if (account.getActive().getThursday().isEnable()) {
-
-                    if (account.getActive().getThursday().getDetail().isEmpty()) {
-                        break;
-                    } else {
-                        //遍历非激活时间区间
-                        for (int i1 = 0; i1 < account.getActive().getThursday().getDetail().size(); i1++) {
-                            String[] time = account.getActive().getThursday().getDetail().get(i1).split("-");
-
-                            //处于非激活时间内
-                            if (TimeUtil.isInTime(time[0], time[1])) {
-                                //不通过
-                                return false;
-                            }
-                        }
-                    }
-
-                } else {
-                    return false;
-                }
-                break;
-            case 5:
-                if (account.getActive().getFriday().isEnable()) {
-
-                    if (account.getActive().getFriday().getDetail().isEmpty()) {
-                        break;
-                    } else {
-                        //遍历非激活时间区间
-                        for (int i1 = 0; i1 < account.getActive().getFriday().getDetail().size(); i1++) {
-                            String[] time = account.getActive().getFriday().getDetail().get(i1).split("-");
-
-                            //处于非激活时间内
-                            if (TimeUtil.isInTime(time[0], time[1])) {
-                                //不通过
-                                return false;
-                            }
-                        }
-                    }
-
-                } else {
-                    return false;
-                }
-                break;
-            case 6:
-                if (account.getActive().getSaturday().isEnable()) {
-
-                    if (account.getActive().getSaturday().getDetail().isEmpty()) {
-                        break;
-                    } else {
-                        //遍历非激活时间区间
-                        for (int i1 = 0; i1 < account.getActive().getSaturday().getDetail().size(); i1++) {
-                            String[] time = account.getActive().getSaturday().getDetail().get(i1).split("-");
-
-                            //处于非激活时间内
-                            if (TimeUtil.isInTime(time[0], time[1])) {
-                                //不通过
-                                return false;
-                            }
-                        }
-                    }
-
-                } else {
-                    return false;
-                }
-                break;
-            case 0:
-                if (account.getActive().getSunday().isEnable()) {
-
-                    if (account.getActive().getSunday().getDetail().isEmpty()) {
-                        break;
-                    } else {
-                        //遍历非激活时间区间
-                        for (int i1 = 0; i1 < account.getActive().getSunday().getDetail().size(); i1++) {
-                            String[] time = account.getActive().getSunday().getDetail().get(i1).split("-");
-
-                            //处于非激活时间内
-                            if (TimeUtil.isInTime(time[0], time[1])) {
-                                //不通过
-                                return false;
-                            }
-                        }
-                    }
-
-                } else {
-                    return false;
-                }
-                break;
+            }
         }
         return true;
     }
 
     @Override
     public boolean checkFreeze(AccountEntity account) {
-        if (dynamicInfo.getFreezeUserInfoMap().containsKey(account.getId())) {
-            //检测是否结束冻结
-            if (dynamicInfo.getFreezeUserInfoMap().get(account.getId()).isBefore(LocalDateTime.now())) {
+        LocalDateTime until = dynamicInfo.getFreezeUserInfoMap().get(account.getId());
+        if (until != null) {
+            if (until.isBefore(LocalDateTime.now())) {
                 dynamicInfo.getFreezeUserInfoMap().remove(account.getId());
-                //解冻，不在冻结状态
                 return false;
             }
-            //仍处于冻结
             return true;
-
-        } else {
-            //不在冻结状态
-            return false;
         }
+        return false;
     }
 
     @Override
     public void lockTask(String deviceToken, AccountEntity account) {
-        LocalDateTime localDateTime = LocalDateTime.now();
-        switch (account.getTaskType()) {
-            case "daily":
-                dynamicInfo.addWorkUser(account.getId(), deviceToken, localDateTime.plusHours(2));
-                break;
-            case "rogue":
-            case "rogue2":
-                dynamicInfo.addWorkUser(account.getId(), deviceToken, localDateTime.plusHours(72));
-                break;
-            case "sand_fire":
-                dynamicInfo.addWorkUser(account.getId(), deviceToken, localDateTime.plusHours(24));
-                break;
-        }
+        LocalDateTime now = LocalDateTime.now();
+        String taskType = Objects.requireNonNullElse(account.getTaskType(), "daily");
+        LocalDateTime expireAt = switch (taskType) {
+            case "rogue", "rogue2" -> now.plusHours(72);
+            case "sand_fire" -> now.plusHours(24);
+            default -> now.plusHours(2);
+        };
+        dynamicInfo.addWorkUser(account.getId(), deviceToken, expireAt);
     }
 
     @Override
     public void log(String deviceToken, AccountEntity account, String level, String title,
                     String content, String imgUrl) {
         var addLogDTO = new AddLogDTO();
-        String type = "";
-        if (Objects.equals(account.getTaskType(), "daily")) {
-            type = "每日";
-        } else if (Objects.equals(account.getTaskType(), "rogue") || Objects.equals(account.getTaskType(), "rogue2")) {
-            type = "肉鸽";
-        } else if (Objects.equals(account.getTaskType(), "sand_fire")) {
-            type = "生息演算";
-        }
+        String type = switch (Objects.requireNonNullElse(account.getTaskType(), "daily")) {
+            case "daily" -> "每日";
+            case "rogue", "rogue2" -> "肉鸽";
+            case "sand_fire" -> "生息演算";
+            default -> "";
+        };
 
-        String detail =
-                "[" + type + "] [" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("HH:mm")) + "] " + type +
-                        content;
+        String detail = "[" + type + "] [" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("HH:mm")) + "] "
+                + type + content;
 
         addLogDTO.setLevel(level)
                 .setTaskType(account.getTaskType())
@@ -533,25 +455,28 @@ public class TaskServiceImpl implements TaskService {
 
     @Override
     public void errorHandle(AccountEntity account, String deviceToken, String type) {
-
-        switch (type) {
-            case ("lineBusy"): {
+        String safeType = Objects.requireNonNullElse(type, "");
+        switch (safeType) {
+            case "lineBusy" -> {
                 dynamicInfo.getFreezeUserInfoMap().put(account.getId(), LocalDateTime.now().plusHours(1));
-                dynamicInfo.getWaitUserList().add(account.getId());
-                break;
+                if (!dynamicInfo.getWaitUserList().contains(account.getId())) {
+                    dynamicInfo.getWaitUserList().add(account.getId());
+                }
             }
-            case ("accountError"): {
-                if (account.getServer() == 0) {
+            case "accountError" -> {
+                if (Long.valueOf(0L).equals(account.getServer())) {
                     if (httpService.isOfficialAccountWork(account.getAccount(), account.getPassword())) {
                         dynamicInfo.getFreezeUserInfoMap().put(account.getId(), LocalDateTime.now().plusHours(1));
-                        dynamicInfo.getWaitUserList().add(account.getId());
+                        if (!dynamicInfo.getWaitUserList().contains(account.getId())) {
+                            dynamicInfo.getWaitUserList().add(account.getId());
+                        }
                     } else {
                         account.setFreeze(1);
                         accountMapper.updateById(account);
                         dynamicInfo.getUserSanInfoMap().remove(account.getId());
                         messageService.push(account, "账号异常", "您的账号密码有误，请在面板更新正确的账号密码，否则托管将无法继续进行");
                     }
-                } else if (account.getServer() == 1) {
+                } else if (Long.valueOf(1L).equals(account.getServer())) {
                     if (httpService.isBiliAccountWork(account.getAccount(), account.getPassword())) {
                         messageService.push(account, "账号异常", "您近期登陆的设备较多，已被B服限制登陆，请立即修改密码并于面板更新密码,否则托管可能将无法继续进行");
                     } else {
@@ -562,108 +487,81 @@ public class TaskServiceImpl implements TaskService {
                     }
                 }
             }
-            default: {
+            default -> {
                 dynamicInfo.getFreezeUserInfoMap().put(account.getId(), LocalDateTime.now().plusMinutes(10));
-                dynamicInfo.getWaitUserList().add(account.getId());
-                break;
+                if (!dynamicInfo.getWaitUserList().contains(account.getId())) {
+                    dynamicInfo.getWaitUserList().add(account.getId());
+                }
             }
         }
     }
 
     @Override
     public void forceHaltTask(Long id) {
-        synchronized (dynamicInfo.getWaitUserList()) {
-            for (Long waiter : dynamicInfo.getWaitUserList()) {
-                if (waiter.equals(id)) {
-                    dynamicInfo.getWaitUserList().remove(waiter);
-                    break;
-                }
-            }
+        if (id == null) {
+            return;
         }
-        synchronized (dynamicInfo.getWorkUserList()) {
-            for (Long worker : dynamicInfo.getWorkUserList()) {
-                if (worker.equals(id)) {
-                    var waitHaltDevice = dynamicInfo.getWorkUserInfoMap().get(worker).getDeviceToken();
-                    dynamicInfo.removeWorkUser(worker);
+        dispatchLock.lock();
+        try {
+            dynamicInfo.getWaitUserList().removeIf(waiter -> Objects.equals(waiter, id));
+            WorkUser workUser = dynamicInfo.getWorkUserInfoMap().get(id);
+            if (workUser != null || dynamicInfo.getWorkUserList().contains(id)) {
+                String waitHaltDevice = workUser != null ? workUser.getDeviceToken() : null;
+                dynamicInfo.removeWorkUser(id);
+                if (waitHaltDevice != null && !dynamicInfo.getHaltList().contains(waitHaltDevice)) {
                     dynamicInfo.getHaltList().add(waitHaltDevice);
-                    break;
                 }
             }
+            dynamicInfo.getFreezeUserInfoMap().remove(id);
+        } finally {
+            dispatchLock.unlock();
         }
-        dynamicInfo.getFreezeUserInfoMap().remove(id);
     }
 
     @Override
     public void calculatingSan() {
-        //获取迭代器
-        Iterator<Map.Entry<Long, UserSan>> entryIterator = dynamicInfo.getUserSanInfoMap().entrySet().iterator();
+        List<Long> userIds = new ArrayList<>(dynamicInfo.getUserSanInfoMap().keySet());
+        LocalDateTime now = LocalDateTime.now();
 
-        //遍历所有用户
-        while (entryIterator.hasNext()) {
-            Long id = entryIterator.next().getKey();
-
+        for (Long id : userIds) {
             var account = accountMapper.selectById(id);
-
-            //无效账号判空
-            if (account == null) {
-                entryIterator.remove();
+            if (account == null || Integer.valueOf(1).equals(account.getDelete())
+                    || Integer.valueOf(1).equals(account.getFreeze())) {
+                dynamicInfo.getUserSanInfoMap().remove(id);
                 continue;
             }
 
-            //检查是否已删除
-            if (account.getDelete() == 1) {
-                entryIterator.remove();
-                continue;
-            }
-
-            //检查是否已冻结
-            if (account.getFreeze() == 1) {
-                entryIterator.remove();
-                continue;
-            }
-
-            //检查是否已到期
-            if (account.getExpireTime().isBefore(LocalDateTime.now())) {
-                entryIterator.remove();
+            if (account.getExpireTime() != null && account.getExpireTime().isBefore(now)) {
+                dynamicInfo.getUserSanInfoMap().remove(id);
                 messageService.push(account, "到期提醒", "您的账号已到期，作战已暂停，若仍需托管请及时续费");
                 continue;
             }
 
-            //递增用户理智
             dynamicInfo.addUserSan(id, 1);
 
-            var san = dynamicInfo.getUserSanInfoMap().get(id).getSan();
-            var maxSan = dynamicInfo.getUserSanInfoMap().get(id).getMaxSan();
+            UserSan userSan = dynamicInfo.getUserSanInfoMap().get(id);
+            if (userSan == null) {
+                continue;
+            }
+            int san = userSan.getSan();
+            int maxSan = userSan.getMaxSan();
 
-            //检查是否到达阈值 阈值为最大值-40
             if (san >= maxSan - 40) {
-
-                //检查待分配队列中是否有重复任务
-                dynamicInfo.getWaitUserList().removeIf(waiter -> waiter.equals(account.getId()));
-
-                //加入待分配队列
+                dynamicInfo.getWaitUserList().removeIf(waiter -> Objects.equals(waiter, account.getId()));
                 dynamicInfo.getWaitUserList().add(account.getId());
 
-                messageService.push(account, "等待分配作战服务器", "您的理智已达到 " + san +
-                        "，等待分配作战服务器中，分配完成后将会自动开始作战");
+                messageService.push(account, "等待分配作战服务器", "您的理智已达到 " + san
+                        + "，等待分配作战服务器中，分配完成后将会自动开始作战");
 
-                //归零理智
                 dynamicInfo.setUserSanZero(id);
             }
 
-            //检查是否到达提醒阈值 阈值为最大值-45
             if (san == maxSan - 45) {
-                messageService.push(account, "作战预告", "您的账号最快将在30" +
-                        "分钟后开始作战，若您当前仍在线，请注意合理把握时间，避免被强制下线\n\n" +
-                        "若您需要轮空本次作战，请前往面板-->设置-->冻结，手动冻结账号来进行轮空\n\n" +
-                        "当前理智: " +
-                        san +
-                        "/" +
-                        maxSan + "\n\n" +
-                        "(可能存在误差，仅供参考)");
+                messageService.push(account, "作战预告", "您的账号最快将在30分钟后开始作战，若您当前仍在线，请注意合理把握时间，避免被强制下线\n\n"
+                        + "若您需要轮空本次作战，请前往面板-->冻结账号来进行轮空\n\n"
+                        + "当前理智: " + san + "/" + maxSan + "\n\n"
+                        + "(可能存在误差，仅供参考)");
             }
-
         }
-
     }
 }
