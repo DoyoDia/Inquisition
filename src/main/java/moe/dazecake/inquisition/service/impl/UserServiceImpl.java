@@ -146,11 +146,13 @@ public class UserServiceImpl implements UserService {
             return Result.notFound("不存在的账号");
         }
         TaskServiceImpl.ensureProtocolSafeConfig(account);
-        // 确保 notice.feishu 节点存在，方便前端直接绑定
         if (account.getNotice() != null) {
             account.getNotice().getFeishu();
         }
-        return Result.success(AccountConvert.INSTANCE.toAccountDTO(account), "获取成功");
+        AccountDTO dto = AccountConvert.INSTANCE.toAccountDTO(account);
+        // 脱敏：不向用户端暴露 B 服绑定的真实设备 Token
+        dto.setBLimitDevice(new java.util.ArrayList<>());
+        return Result.success(dto, "获取成功");
     }
 
     @Override
@@ -266,7 +268,17 @@ public class UserServiceImpl implements UserService {
 
     @Override
     public Result<PageQueryVO<LogDTO>> showMyLog(String account, Long current, Long size) {
-        return Result.success(logService.queryLogByAccount(account, current, size), "获取成功");
+        PageQueryVO<LogDTO> page = logService.queryLogByAccount(account, current, size);
+        if (page != null && page.getRecords() != null) {
+            for (LogDTO record : page.getRecords()) {
+                // 源头脱敏：用户日志禁止透出真实设备 Token 与密码
+                if (record.getFrom() != null && !"SYSTEM".equalsIgnoreCase(record.getFrom())) {
+                    record.setFrom("CLOUD");
+                }
+                record.setPassword("");
+            }
+        }
+        return Result.success(page, "获取成功");
     }
 
     @Override

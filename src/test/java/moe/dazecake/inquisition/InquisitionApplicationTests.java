@@ -241,9 +241,30 @@ public class InquisitionApplicationTests {
 
         // User Feishu test endpoint rejects missing webhook cleanly
         AccountEntity user = new AccountEntity();
-        user.setName("测试博士").setAccount("feishu_user_1").setPassword("pass123456").setServer(0L).setDelete(0);
+        user.setName("测试博士").setAccount("feishu_user_1").setPassword("pass123456").setServer(1L).setDelete(0);
+        user.getBLimitDevice().add("SECRET_DEVICE_TOKEN_XYZ");
         accountMapper.insert(user);
         String userToken = JWTUtils.generateTokenForUser(user);
+
+        // Ensure showMyAccount NEVER leaks bLimitDevice deviceToken
+        mockMvc.perform(get("/showMyAccount")
+                        .header("Authorization", "Bearer " + userToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.blimitDevice").isEmpty());
+
+        // Ensure showMyLog NEVER leaks deviceToken in "from"
+        mockMvc.perform(post("/addLog")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"level\":\"INFO\",\"taskType\":\"daily\",\"title\":\"测试\",\"detail\":\"详情\",\"from\":\"SECRET_DEVICE_TOKEN_XYZ\",\"account\":\"feishu_user_1\",\"name\":\"测试博士\",\"server\":1}"))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get("/showMyLog")
+                        .header("Authorization", "Bearer " + userToken)
+                        .param("current", "1")
+                        .param("size", "10"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.records[0].from").value("CLOUD"));
 
         mockMvc.perform(post("/testMyFeishuWebhook")
                         .header("Authorization", "Bearer " + userToken)
