@@ -42,6 +42,12 @@ public class NoticeController {
         return Result.success("创建成功");
     }
 
+    @Operation(summary = "健康探针")
+    @GetMapping("/")
+    public Result<String> rootHealth() {
+        return Result.success("Inquisition v2.0.0 running");
+    }
+
     @Operation(summary = "获取公告")
     @GetMapping("/getAnnouncement")
     public Result<HashMap<String, String>> getAnnouncement() {
