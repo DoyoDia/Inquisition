@@ -1,5 +1,6 @@
 package moe.dazecake.inquisition.config;
 
+import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
 import moe.dazecake.inquisition.utils.Result;
 import org.springframework.http.HttpStatus;
@@ -21,8 +22,15 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
-    public Result<String> handleUnreadableBody(HttpMessageNotReadableException ex) {
-        log.warn("【请求解析失败】 {}", ex.getMessage());
+    public Result<String> handleUnreadableBody(HttpMessageNotReadableException ex, HttpServletRequest request) {
+        String uri = request != null ? request.getRequestURI() : "";
+        String msg = ex.getMessage() != null ? ex.getMessage() : "";
+        // Lua cjson encodes an empty table as [] occasionally on /heartBeat; keep logs clean
+        if ("/heartBeat".equals(uri) && msg.contains("START_ARRAY")) {
+            log.debug("【心跳空数组忽略】 uri={} msg={}", uri, msg);
+        } else {
+            log.warn("【请求解析失败】 uri={} msg={}", uri, msg);
+        }
         return Result.paramError("请求体 JSON 格式错误");
     }
 
